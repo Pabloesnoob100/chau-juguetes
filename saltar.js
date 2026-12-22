@@ -1,5 +1,6 @@
 // Chau Juguetes: salta los cortes publicitarios de Mercado Play, quita el
-// anuncio que sale al pausar y corrige dónde queda guardado «seguir viendo».
+// anuncio que sale al pausar, corrige dónde queda guardado «seguir viendo» y
+// pone el audio en español latino.
 //
 // Los anuncios vienen pegados dentro del mismo video (por eso Brave no puede
 // bloquearlos), pero el reproductor pide una lista con el segundo exacto donde
@@ -7,8 +8,9 @@
 //
 // A los del medio se les gana la mano: justo antes de que empiecen se le pide al
 // propio reproductor que salte, y pasa del capítulo al capítulo sin cargar los
-// anuncios. El del inicio, y cualquiera en que eso falle, se salta adelantando
-// el video por tramos: la duración llega solo hasta lo que ya se descargó.
+// anuncios. La imagen no se tapa hasta que de verdad se mueve, así que la pantalla
+// negra dura lo menos posible. El del inicio, y cualquiera en que eso falle, se
+// salta adelantando el video por tramos: la duración llega solo hasta lo descargado.
 //
 // De cada salto se anota cuánto tardó en volver a verse el video, para afinar la
 // extensión con datos reales. Queda en este navegador y no sale de aquí: en la
@@ -18,10 +20,13 @@
 
   const ETIQUETA = '[Chau Juguetes]';
   const DESDE_CONTROL_S = 120;    // antes de este segundo no se usa el control
-  const ANTICIPO_S = 0.4;         // cuánto antes del corte del medio se actúa
+  const ANTICIPO_S = 0.4;         // cuánto antes del corte del medio se actúa, como mínimo
+  const ANTICIPO_MAX_S = 1.2;     // y como máximo, si el reproductor tarda en obedecer
+  const CLAVE_DEMORA = 'chauJuguetes.demora';
   const MARGEN_MS = 500;          // para que el reproductor registre que el corte empezó
   const ESPERA_CONTROL_MS = 4000; // si el reproductor no salta en esto, va por tramos
   const PACIENCIA_MS = 20000;     // si el salto se atasca, se vuelve a mostrar el video
+  const IDIOMA_PLAZO_MS = 4000;   // cuánto se insiste en el español desde que cambian las pistas
   const REGISTRAR = true;         // anotar los tiempos de cada salto (al final del archivo)
   let cortes = [];                // [{ ini, fin }] en segundos del video
   let sesionDeCortes = '';        // de qué apertura del episodio son esos cortes
@@ -30,6 +35,29 @@
   let ultimaPos = 0;              // por dónde iba el video
   let miDestino = -10;            // a dónde lo mandó la extensión
   let posAlPausar = -10;          // dónde estaba el video en la última pausa
+  let demora = 0;                 // segundos que tarda en moverse desde que se le pide (se mide)
+  let pistasVistas = '';          // qué pistas de audio había la última vez
+  let insistirHasta = 0;          // hasta cuándo se vuelve a poner el español
+  let negativa = null;            // la última vez que el control no sirvió, y por qué
+
+  try {
+    demora = Math.min(3, Math.max(0, Number(localStorage.getItem(CLAVE_DEMORA)) || 0));
+  } catch (e) {
+    // Sin almacenamiento se usa el anticipo mínimo.
+  }
+
+  // En un equipo lento se le pide antes, para que se mueva justo al llegar al corte.
+  const anticipo = () => Math.min(ANTICIPO_MAX_S, Math.max(ANTICIPO_S, demora + 0.15));
+
+  function aprender(segundos) {
+    if (!(segundos >= 0 && segundos < 3)) return;
+    demora = demora ? (demora + segundos) / 2 : segundos;
+    try {
+      localStorage.setItem(CLAVE_DEMORA, demora.toFixed(2));
+    } catch (e) {
+      // Queda para lo que dure la página.
+    }
+  }
 
   const fetchOriginal = window.fetch;
 
@@ -40,6 +68,8 @@
       if (url.includes('/v1/session/')) {
         cortes = []; // empieza otro capítulo
         ultimaPos = 0;
+        pistasVistas = '';
+        negativa = null;
         nuevaVisita();
         // Si la página cree que hay un bloqueador, pide un modo distinto que
         // podría venir sin la lista de cortes. Se pide siempre el modo normal.
@@ -166,9 +196,9 @@
     return null;
   }
 
-  // El control interno del reproductor, el mismo que usa la página para omitir
-  // anuncios. Se llega por el árbol de React y viene envuelto en varias capas.
-  function controlDe(video, corte) {
+  // El reproductor de la página (Bitmovin). Se llega por el árbol de React y viene
+  // envuelto en varias capas.
+  function reproductorDe(video) {
     try {
       let nodo = video;
       let clave;
@@ -176,33 +206,109 @@
         nodo = nodo.parentElement;
       }
       for (let fibra = nodo && nodo[clave]; fibra; fibra = fibra.return) {
-        let control = fibra.memoizedProps?.value?.bitmovinPlayerRef?.current;
-        if (!control) continue;
-        while (control.player) control = control.player;
-        const sirve =
-          Math.abs(control.getCurrentTime() - video.currentTime) < 2 && // mismo reloj
-          corte.fin + 1 < control.getDuration(); // el corte del final se deja correr
-        return sirve ? control : null;
+        let reproductor = fibra.memoizedProps?.value?.bitmovinPlayerRef?.current;
+        if (!reproductor) continue;
+        while (reproductor.player) reproductor = reproductor.player;
+        return reproductor;
       }
     } catch (e) {
-      // La página cambió por dentro: se sigue por tramos.
+      // La página cambió por dentro.
     }
     return null;
   }
 
-  // ¿Empieza (o está por empezar) un corte? Entonces se tapa y se silencia.
-  function revisar(video) {
+  // Qué dijo el reproductor cuando no sirvió para pedirle el salto.
+  function motivoSinControl(video, corte) {
+    try {
+      const control = reproductorDe(video);
+      return {
+        ini: corte.ini,
+        t: Math.round(video.currentTime * 10) / 10,
+        reloj: control && Math.round((control.getCurrentTime() - video.currentTime) * 10) / 10,
+        dura: control && Math.round(control.getDuration()),
+      };
+    } catch (e) {
+      return { ini: corte.ini };
+    }
+  }
+
+  // El mismo control que usa la página para omitir anuncios, si sirve para este corte.
+  // Sin él se sigue por tramos.
+  function controlDe(video, corte) {
+    try {
+      const control = reproductorDe(video);
+      const sirve =
+        control &&
+        Math.abs(control.getCurrentTime() - video.currentTime) < 2 && // mismo reloj
+        corte.fin + 1 < control.getDuration(); // el corte del final se deja correr
+      return sirve ? control : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // ── Idioma ───────────────────────────────────────────────────────────────
+  // La página pone tu idioma cuando el reproductor arranca, y en ese momento suele
+  // sonar un anuncio, que viene marcado en inglés: el capítulo sigue en inglés. Por
+  // eso, cada vez que cambian las pistas (empieza el capítulo o se vuelve de un
+  // anuncio) se pone el español latino. Pasado ese momento, un cambio a mano se respeta.
+
+  // De las pistas en español, la latina antes que la de España.
+  function espanol(pistas) {
+    const nota = (p) => {
+      if (!/^(es|spa)\b/i.test(p.lang || '') && !/espa[ñn]ol/i.test(p.label || '')) return 0;
+      const nombre = `${p.lang} ${p.label}`;
+      if (/latin|es-(419|mx|us|pe|la)/i.test(nombre)) return 3;
+      return /españa|castellano|es-es/i.test(nombre) ? 1 : 2;
+    };
+    const mejor = [...pistas].sort((a, b) => nota(b) - nota(a))[0];
+    return mejor && nota(mejor) ? mejor : null;
+  }
+
+  function cuidarIdioma(video) {
+    if (!enPaginaDelReproductor() || !esElReproductor(video)) return;
+    try {
+      const reproductor = reproductorDe(video);
+      const pistas = reproductor?.getAvailableAudio() || [];
+      if (!pistas.length) return;
+      const firma = pistas.map((p) => `${p.id} ${p.lang}`).join();
+      const ahora = performance.now();
+      if (firma !== pistasVistas) {
+        pistasVistas = firma;
+        insistirHasta = ahora + IDIOMA_PLAZO_MS;
+      }
+      if (ahora > insistirHasta) return;
+      const pista = espanol(pistas);
+      if (!pista || reproductor.getAudio()?.id === pista.id) return;
+      reproductor.setAudio(pista.id);
+      console.log(ETIQUETA, `audio puesto en ${pista.label || pista.lang}`);
+    } catch (e) {
+      // Sin acceso al reproductor se queda el idioma que haya.
+    }
+  }
+
+  // ¿Empieza (o está por empezar) un corte? Entonces se salta.
+  // veniaDe: por dónde iba el video justo antes.
+  function revisar(video, veniaDe) {
     if (salto || !enPaginaDelReproductor() || !esElReproductor(video)) return;
     const t = video.currentTime;
-    const corte = cortes.find((c) => t >= c.ini - ANTICIPO_S && t < c.fin - 0.3);
+    const corte = cortes.find((c) => t >= c.ini - anticipo() && t < c.fin - 0.3);
     if (!corte || descargadoHasta(video) === null) return;
 
-    // El control solo se usa al llegar a un corte del medio viendo el capítulo.
-    // En el arranque (donde la página puede estar moviéndose sola) y cuando ya
-    // se está dentro de un corte, se salta como siempre.
-    const llegando = corte.ini > DESDE_CONTROL_S && t < corte.ini - 0.05;
+    // El control solo se usa al llegar a un corte del medio viendo el capítulo,
+    // justo antes o recién empezado (a veces el aviso llega un pelo tarde).
+    // En el arranque (donde la página puede estar moviéndose sola) y cuando se
+    // aparece dentro de un corte, se salta como siempre.
+    const llegando =
+      corte.ini > DESDE_CONTROL_S &&
+      (t < corte.ini - 0.05 ||
+        (t < corte.ini + 1.5 && veniaDe > corte.ini - 30 && veniaDe < corte.ini + 1.5));
     const control = llegando && controlSirve ? controlDe(video, corte) : null;
-    if (!control && t < corte.ini - 0.1) return; // sin control, se espera a que empiece
+    if (!control && t < corte.ini - 0.1) {
+      // Sin control, se espera a que empiece. Se anota por qué no estaba, para afinar.
+      if (llegando && controlSirve) negativa = motivoSinControl(video, corte);
+      return;
+    }
 
     const ahora = performance.now();
     salto = {
@@ -210,23 +316,29 @@
       corte,
       control,
       de: t,
+      veniaDe,
+      antes: negativa && negativa.ini === corte.ini ? negativa : undefined,
       pedido: 0, // cuándo se le pidió saltar al reproductor
       desde: ahora,
       ultimoBrinco: ahora,
       mudo: video.muted,
       opacidad: video.style.opacity,
-      tapado: true,
+      tapado: false,
       brincos: 0,
     };
     abrirRegistro(t, control);
-    tapar();
+    // Con el control la imagen se deja hasta que el reproductor se mueva: mientras tarda en
+    // obedecer sigue el capítulo, y al moverse queda quieto el último cuadro.
+    if (!control) tapar();
     avisar('Saltando anuncios…');
-    salto.reloj = setInterval(avanzar, control ? 100 : 200);
+    // Con el control se mira muy seguido, para tapar antes de que asome un anuncio.
+    salto.reloj = setInterval(avanzar, control ? 30 : 200);
     if (control) pedirSalto(control, corte.fin + 0.1);
   }
 
   function pedirSalto(control, destino) {
     salto.pedido = performance.now();
+    salto.destino = destino;
     miDestino = destino;
     marcaSalto('pide', r1(destino));
     try {
@@ -240,6 +352,7 @@
     salto.rechazado = true;
     marcaSalto('rechazado');
     salto.control = null;
+    tapar();
   }
 
   // Se repite hasta que se vea lo que sigue al corte.
@@ -258,10 +371,13 @@
     const hayImagen = !salto.pedido || video.readyState >= 3 || video.ended;
     if (pasado && (hayImagen || tarde)) return terminar(true);
 
+    // ¿Lo que se está viendo es anuncio? (Mientras se mueve queda un cuadro del capítulo.)
+    const aLaVista = !video.seeking && t >= corte.ini - 0.05 && t < corte.fin - 0.3;
     if (tarde) {
       marcaUnaVez('paciencia');
+      salto.rendido = true;
       destapar();
-    } else if (salto.tapado) tapar();
+    } else if (!salto.rendido && (salto.tapado || aLaVista)) tapar();
 
     const hasta = descargadoHasta(video);
     if (pasado || video.seeking || hasta === null) return; // esperando datos
@@ -272,6 +388,7 @@
       salto.control = null; // no hizo caso: se sigue por tramos
       salto.sinRespuesta = true;
       marcaSalto('sinRespuesta');
+      tapar();
     }
 
     const meta = corte.fin + 0.1;
@@ -293,6 +410,11 @@
   }
 
   function tapar() {
+    salto.tapado = true;
+    if (!salto.tapadoEn) {
+      salto.tapadoEn = performance.now();
+      marcaSalto('tapa');
+    }
     salto.video.muted = true;
     salto.video.style.opacity = '0';
   }
@@ -308,6 +430,7 @@
   function terminar(saltado) {
     const { video, corte, de, desde, brincos, pedido, reloj } = salto;
     clearInterval(reloj);
+    cuidarIdioma(video); // antes de devolver el sonido
     destapar();
     const medidas = cerrarRegistro(saltado) || ''; // antes de soltar el salto
     salto = null;
@@ -363,9 +486,24 @@
           if (esElReproductor(video)) posAlPausar = video.currentTime;
           return;
         }
-        if (evento === 'seeking') return anotarAdelanto(video);
-        if (esElReproductor(video) && !video.seeking) ultimaPos = video.currentTime;
-        revisar(video);
+        if (evento === 'seeking') {
+          // El reproductor empieza a moverse: se anota cuánto tardó en obedecer. Solo cuenta
+          // el movimiento hacia donde se le pidió, no los que hace por su cuenta.
+          const esElPedido = salto && Math.abs(video.currentTime - salto.destino) < 2;
+          if (esElPedido && !salto.movido && video === salto.video) {
+            salto.movido = performance.now();
+            aprender((salto.movido - salto.pedido) / 1000);
+          }
+          return anotarAdelanto(video);
+        }
+        const veniaDe = ultimaPos;
+        // Al pasar de un tramo a otro el reproductor a veces recarga el video y por un instante
+        // marca el segundo 0: eso no cuenta como «por dónde iba».
+        if (esElReproductor(video) && !video.seeking && video.currentTime > 1) {
+          ultimaPos = video.currentTime;
+        }
+        cuidarIdioma(video);
+        revisar(video, veniaDe);
       },
       true,
     );
@@ -379,7 +517,7 @@
   //   chauJuguetes.resumen()  lo último anotado, en texto corto
   //   chauJuguetes.bajar()    baja todo a un archivo .json
   //   chauJuguetes.borrar()   empieza de cero
-  const VERSION = '1.6';
+  const VERSION = '1.8';
   const CLAVE_REGISTRO = 'chauJuguetes.registro';
   const MAX_REGISTROS = 300;
   const MAX_MARCAS = 80;          // por salto
@@ -520,7 +658,9 @@
     const s = salto;
     const ahora = performance.now();
     const primero = s.pedido || s.primerBrinco || 0; // cuándo se movió el video por primera vez
-    const negro = (s.reveladoEn || ahora) - s.desde;
+    const negro = s.tapadoEn ? (s.reveladoEn || ahora) - s.tapadoEn : 0;
+    // Si no se tapó, lo que se notó fue el cuadro quieto mientras se movía.
+    const quieto = !s.tapadoEn && s.movido ? (s.imagen || ahora) - s.movido : 0;
     const desdePedir = (t) => (t ? r0(t - (primero || s.desde)) : null);
     marcaSalto('fin', saltado ? 'ok' : 'interrumpido');
     const registro = {
@@ -540,12 +680,15 @@
       a: r1(s.video.currentTime),
       ms: {
         negro: r0(negro), // lo que estuvo tapado: la pantalla negra que se ve
+        quieto: r0(quieto), // sin taparse: cuánto quedó la imagen detenida
         total: r0(ahora - s.desde),
         hastaPedir: primero ? r0(primero - s.desde) : null, // de detectarlo a mover el video
         imagen: desdePedir(s.imagen), // de mover el video a poder mostrar un cuadro del capítulo
         fluye: desdePedir(s.fluye), // de mover el video a que siga reproduciendo con normalidad
       },
       faltaba: s.faltaba, // segundos que faltaban para el corte al detectarlo
+      veniaDe: r1(s.veniaDe), // por dónde iba el video justo antes
+      antes: s.antes, // si antes de llegar el control no servía, por qué
       buf: { antes: s.bufAntes, cubreFin: s.cubreFin },
       res: { antes: s.resAntes, revela: s.resRevela },
       linea: s.linea || [],
@@ -556,6 +699,7 @@
     if (saltado) vigilarDespues(registro, s, primero || s.desde);
 
     let texto = ` · en negro ${(negro / 1000).toFixed(1)} s`;
+    if (quieto) texto += `, imagen quieta ${(quieto / 1000).toFixed(1)} s`;
     if (s.imagen) texto += `, con imagen ${seg(desdePedir(s.imagen))} s`;
     if (s.fluye) texto += `, fluyendo ${seg(desdePedir(s.fluye))} s`;
     if (s.imagen || s.fluye) texto += ' tras pedirlo';
@@ -666,6 +810,7 @@
     }
     return (
       `${hora(r.ts)} ${r.tipo} seg ${r.ini} (${r.dur} s) ${via}: negro ${seg(r.ms.negro)} s, ` +
+      (r.ms.quieto ? `quieta ${seg(r.ms.quieto)} s, ` : '') +
       `con imagen ${seg(r.ms.imagen)} s, fluye ${seg(r.ms.fluye)} s, ${r.brincos} brinco(s)${despues}` +
       (r.ok ? '' : ' · INTERRUMPIDO')
     );

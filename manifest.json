@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Chau Juguetes (Mercado Play)",
-  "version": "1.6",
-  "description": "Salta los cortes publicitarios y quita el anuncio de pausa en Mercado Play Perú. Solo actúa en esa página.",
+  "version": "1.8",
+  "description": "Salta los cortes publicitarios, quita el anuncio de pausa y pone el audio en español en Mercado Play Perú. Solo actúa ahí.",
   "content_scripts": [
     {
       "matches": ["https://play.mercadolibre.com.pe/*"],
