@@ -19,6 +19,11 @@ reabrirla, quedó cargando sin arrancar.
 
 Necesita una versión reciente de «Android System WebView».
 
+## Descargar
+
+El APK ya compilado está en [Releases](https://github.com/Pabloesnoob100/chau-juguetes/releases/latest),
+con los pasos para instalarlo. Más abajo está cómo compilarlo por tu cuenta.
+
 ## Control
 
 | Botón | En el inicio, las series y las fichas | En el capítulo |

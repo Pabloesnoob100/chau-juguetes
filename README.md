@@ -3,7 +3,7 @@
 Bloqueador de anuncios para **Mercado Libre Play** (Mercado Play) Perú. Salta la publicidad de series y películas, para quien no aguanta ver los mismos tres comerciales una y otra vez.
 
 - **En la computadora:** extensión para Brave y Chrome.
-- **En la tele:** app para Android TV, en la carpeta [`tv/`](tv/), con el mismo código.
+- **En la tele:** app para Android TV con el mismo código. [Descarga el APK](https://github.com/Pabloesnoob100/chau-juguetes/releases/latest) o mira la carpeta [`tv/`](tv/).
 
 ## Qué hace
 
